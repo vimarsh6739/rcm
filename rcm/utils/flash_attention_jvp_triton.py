@@ -118,6 +118,7 @@ def _attn_fwd(
     HEAD_DIM_QK: tl.constexpr, HEAD_DIM_V: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
+    # tQ=None selects the primal for VTC. The analytical path uses all tangent pointers.
     pid_m  = tl.program_id(0).to(tl.int64)   # query block id
     pid_bh = tl.program_id(1).to(tl.int64)   # fused batch-head
 
@@ -138,19 +139,22 @@ def _attn_fwd(
 
     # Q / tQ: [BM, Dq]
     Q_ptrs  = Q  + q_base + offs_m[:, None] * stride_qm + offs_dq[None, :] * stride_qd
-    tQ_ptrs = tQ + q_base + offs_m[:, None] * stride_qm + offs_dq[None, :] * stride_qd
+    if tQ is not None:
+        tQ_ptrs = tQ + q_base + offs_m[:, None] * stride_qm + offs_dq[None, :] * stride_qd
     m_mask = offs_m < SEQ_LEN_Q
     q  = tl.load(Q_ptrs,  mask=m_mask[:, None], other=0.0)
-    tq = tl.load(tQ_ptrs, mask=m_mask[:, None], other=0.0)
+    if tQ is not None:
+        tq = tl.load(tQ_ptrs, mask=m_mask[:, None], other=0.0)
 
     # streaming softmax stats (base-2)
     m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)  # row max in log2 domain
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)                # row sum of exp2
     # JVP-specific accumulators (Algorithm 2: O, A, r, B)
     o_i = tl.zeros([BLOCK_M, HEAD_DIM_V], dtype=tl.float32)    # O~ (unnormalized)
-    A_i = tl.zeros([BLOCK_M, HEAD_DIM_V], dtype=tl.float32)    # A~ = P~ tV
-    B_i = tl.zeros([BLOCK_M, HEAD_DIM_V], dtype=tl.float32)    # B~ = H~ V
-    r_i = tl.zeros([BLOCK_M], dtype=tl.float32)                # r~ = rowsum(H~)
+    if tQ is not None:
+        A_i = tl.zeros([BLOCK_M, HEAD_DIM_V], dtype=tl.float32)    # A~ = P~ tV
+        B_i = tl.zeros([BLOCK_M, HEAD_DIM_V], dtype=tl.float32)    # B~ = H~ V
+        r_i = tl.zeros([BLOCK_M], dtype=tl.float32)                # r~ = rowsum(H~)
 
     qk_scale_log2 = sm_scale * 1.4426950408889634  # scale for exp2
 
@@ -162,9 +166,11 @@ def _attn_fwd(
 
         # K / tK in transposed tile layout: [Dq, BN]
         K_ptrs  = K  + k_base + n_idx[None, :] * stride_kn + offs_dq[:, None] * stride_kd
-        tK_ptrs = tK + k_base + n_idx[None, :] * stride_kn + offs_dq[:, None] * stride_kd
+        if tQ is not None:
+            tK_ptrs = tK + k_base + n_idx[None, :] * stride_kn + offs_dq[:, None] * stride_kd
         k  = tl.load(K_ptrs,  mask=n_mask[None, :], other=0.0)
-        tk = tl.load(tK_ptrs, mask=n_mask[None, :], other=0.0)
+        if tQ is not None:
+            tk = tl.load(tK_ptrs, mask=n_mask[None, :], other=0.0)
 
         # scores in log2 domain: qk = (QK^T) * sm_scale / ln2
         qk = tl.dot(q, k).to(tl.float32) * qk_scale_log2
@@ -178,31 +184,36 @@ def _attn_fwd(
 
         l_i = l_i * alpha + l_ij
         o_i = o_i * alpha[:, None]
-        A_i = A_i * alpha[:, None]
-        B_i = B_i * alpha[:, None]
-        r_i = r_i * alpha
+        if tQ is not None:
+            A_i = A_i * alpha[:, None]
+            B_i = B_i * alpha[:, None]
+            r_i = r_i * alpha
 
         # V / tV: [BN, Dv]
         V_ptrs  = V  + v_base + n_idx[:, None] * stride_vn + offs_dv[None, :] * stride_vd
-        tV_ptrs = tV + v_base + n_idx[:, None] * stride_vn + offs_dv[None, :] * stride_vd
+        if tQ is not None:
+            tV_ptrs = tV + v_base + n_idx[:, None] * stride_vn + offs_dv[None, :] * stride_vd
         v  = tl.load(V_ptrs,  mask=n_mask[:, None], other=0.0)
-        tv = tl.load(tV_ptrs, mask=n_mask[:, None], other=0.0)
+        if tQ is not None:
+            tv = tl.load(tV_ptrs, mask=n_mask[:, None], other=0.0)
 
-        # ---- JVP pieces ----
-        # tS = (tQ K^T + Q tK^T) * sm_scale
-        tS = (tl.dot(tq, k).to(tl.float32) + tl.dot(q, tk).to(tl.float32)) * sm_scale
-        tS = tl.where(n_mask[None, :], tS, 0.0)
+            # ---- JVP pieces ----
+            # tS = (tQ K^T + Q tK^T) * sm_scale
+            tS = (tl.dot(tq, k).to(tl.float32) + tl.dot(q, tk).to(tl.float32)) * sm_scale
+            tS = tl.where(n_mask[None, :], tS, 0.0)
 
-        # H~ = P~ ⊙ tS  (use unnormalized P~)
-        Htilde = p * tS
-        r_i += tl.sum(Htilde, axis=1)
+            # H~ = P~ ⊙ tS  (use unnormalized P~)
+            Htilde = p * tS
+            r_i += tl.sum(Htilde, axis=1)
 
         # accumulate O~, A~, B~ (Algorithm 2)
         p = p.to(v.dtype)
-        Htilde = Htilde.to(v.dtype)
+        if tQ is not None:
+            Htilde = Htilde.to(v.dtype)
         o_i = tl.dot(p, v, o_i)
-        A_i = tl.dot(p, tv, A_i)
-        B_i = tl.dot(Htilde, v, B_i)
+        if tQ is not None:
+            A_i = tl.dot(p, tv, A_i)
+            B_i = tl.dot(Htilde, v, B_i)
 
         m_i = m_ij
 
@@ -212,20 +223,23 @@ def _attn_fwd(
 
     inv_l_i = 1.0 / l_i
     O_i  = o_i * inv_l_i[:, None]
-    A_i  = A_i * inv_l_i[:, None]
-    B_i  = B_i * inv_l_i[:, None]
-    mu_i = r_i * inv_l_i
-    tO_i = A_i + B_i - mu_i[:, None] * O_i
+    if tQ is not None:
+        A_i  = A_i * inv_l_i[:, None]
+        B_i  = B_i * inv_l_i[:, None]
+        mu_i = r_i * inv_l_i
+        tO_i = A_i + B_i - mu_i[:, None] * O_i
 
     lse = (m_i + tl.math.log2(l_i)) * 0.6931471805599453
 
     # store
     O_ptrs  = O  + o_base + offs_m[:, None] * stride_om + offs_dv[None, :] * stride_od
-    tO_ptrs = tO + o_base + offs_m[:, None] * stride_om + offs_dv[None, :] * stride_od
+    if tQ is not None:
+        tO_ptrs = tO + o_base + offs_m[:, None] * stride_om + offs_dv[None, :] * stride_od
     LSE_ptrs = LSE + pid_bh * SEQ_LEN_Q + offs_m
 
     tl.store(O_ptrs,  O_i.to(O.type.element_ty),   mask=m_mask[:, None])
-    tl.store(tO_ptrs, tO_i.to(tO.type.element_ty), mask=m_mask[:, None])
+    if tQ is not None:
+        tl.store(tO_ptrs, tO_i.to(tO.type.element_ty), mask=m_mask[:, None])
     tl.store(LSE_ptrs, lse, mask=m_mask)
 
 
@@ -265,6 +279,7 @@ def _attn_fwd_magi(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
+    # tQ=None selects the primal for VTC. The analytical path uses all tangent pointers.
     pid_task = tl.program_id(0).to(tl.int64)
     pid_bh = tl.program_id(1).to(tl.int64)
 
@@ -297,9 +312,11 @@ def _attn_fwd_magi(
 
     # load Q / tQ
     Q_ptrs  = Q  + q_base + offs_m[:, None].to(tl.int64) * stride_qm + offs_dq[None, :].to(tl.int64) * stride_qd
-    tQ_ptrs = tQ + q_base + offs_m[:, None].to(tl.int64) * stride_qm + offs_dq[None, :].to(tl.int64) * stride_qd
+    if tQ is not None:
+        tQ_ptrs = tQ + q_base + offs_m[:, None].to(tl.int64) * stride_qm + offs_dq[None, :].to(tl.int64) * stride_qd
     q  = tl.load(Q_ptrs,  mask=m_mask[:, None], other=0.0)
-    tq = tl.load(tQ_ptrs, mask=m_mask[:, None], other=0.0)
+    if tQ is not None:
+        tq = tl.load(tQ_ptrs, mask=m_mask[:, None], other=0.0)
 
     # streaming softmax stats (log2 domain)
     m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
@@ -307,9 +324,10 @@ def _attn_fwd_magi(
 
     # JVP accumulators (unnormalized, in the same exp2(logit-m_i) basis)
     o_i = tl.zeros([BLOCK_M, HEAD_DIM_V], dtype=tl.float32)
-    A_i = tl.zeros([BLOCK_M, HEAD_DIM_V], dtype=tl.float32)
-    B_i = tl.zeros([BLOCK_M, HEAD_DIM_V], dtype=tl.float32)
-    r_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+    if tQ is not None:
+        A_i = tl.zeros([BLOCK_M, HEAD_DIM_V], dtype=tl.float32)
+        B_i = tl.zeros([BLOCK_M, HEAD_DIM_V], dtype=tl.float32)
+        r_i = tl.zeros([BLOCK_M], dtype=tl.float32)
 
     qk_scale_log2 = sm_scale * 1.4426950408889634  # *= 1/ln(2)
 
@@ -336,9 +354,11 @@ def _attn_fwd_magi(
 
             # K / tK: [Dq, BN]
             K_ptrs  = K  + k_base + n_idx[None, :].to(tl.int64) * stride_kn + offs_dq[:, None].to(tl.int64) * stride_kd
-            tK_ptrs = tK + k_base + n_idx[None, :].to(tl.int64) * stride_kn + offs_dq[:, None].to(tl.int64) * stride_kd
+            if tQ is not None:
+                tK_ptrs = tK + k_base + n_idx[None, :].to(tl.int64) * stride_kn + offs_dq[:, None].to(tl.int64) * stride_kd
             k  = tl.load(K_ptrs,  mask=n_mask[None, :], other=0.0)
-            tk = tl.load(tK_ptrs, mask=n_mask[None, :], other=0.0)
+            if tQ is not None:
+                tk = tl.load(tK_ptrs, mask=n_mask[None, :], other=0.0)
 
             # qk in log2 domain
             qk = tl.dot(q, k).to(tl.float32) * qk_scale_log2
@@ -357,29 +377,34 @@ def _attn_fwd_magi(
 
             l_i = l_i * alpha + l_ij
             o_i = o_i * alpha[:, None]
-            A_i = A_i * alpha[:, None]
-            B_i = B_i * alpha[:, None]
-            r_i = r_i * alpha
+            if tQ is not None:
+                A_i = A_i * alpha[:, None]
+                B_i = B_i * alpha[:, None]
+                r_i = r_i * alpha
             m_i = m_ij
 
             # V / tV: [BN, Dv]
             V_ptrs  = V  + v_base + n_idx[:, None].to(tl.int64) * stride_vn + offs_dv[None, :].to(tl.int64) * stride_vd
-            tV_ptrs = tV + v_base + n_idx[:, None].to(tl.int64) * stride_vn + offs_dv[None, :].to(tl.int64) * stride_vd
+            if tQ is not None:
+                tV_ptrs = tV + v_base + n_idx[:, None].to(tl.int64) * stride_vn + offs_dv[None, :].to(tl.int64) * stride_vd
             v  = tl.load(V_ptrs,  mask=n_mask[:, None], other=0.0)
-            tv = tl.load(tV_ptrs, mask=n_mask[:, None], other=0.0)
+            if tQ is not None:
+                tv = tl.load(tV_ptrs, mask=n_mask[:, None], other=0.0)
 
-            # tS (natural domain)
-            tS = (tl.dot(tq, k).to(tl.float32) + tl.dot(q, tk).to(tl.float32)) * sm_scale
-            tS = tl.where(m_mask[:, None] & n_mask[None, :], tS, 0.0)
+                # tS (natural domain)
+                tS = (tl.dot(tq, k).to(tl.float32) + tl.dot(q, tk).to(tl.float32)) * sm_scale
+                tS = tl.where(m_mask[:, None] & n_mask[None, :], tS, 0.0)
 
-            Htilde = p * tS
-            r_i += tl.sum(Htilde, axis=1)
+                Htilde = p * tS
+                r_i += tl.sum(Htilde, axis=1)
 
             p_f = p.to(v.dtype)
-            H_f = Htilde.to(v.dtype)
+            if tQ is not None:
+                H_f = Htilde.to(v.dtype)
             o_i = tl.dot(p_f, v, o_i)
-            A_i = tl.dot(p_f, tv, A_i)
-            B_i = tl.dot(H_f, v, B_i)
+            if tQ is not None:
+                A_i = tl.dot(p_f, tv, A_i)
+                B_i = tl.dot(H_f, v, B_i)
 
             start_n += BLOCK_N
 
@@ -390,19 +415,22 @@ def _attn_fwd_magi(
     inv_l = 1.0 / l_i_safe
 
     O_i  = o_i * inv_l[:, None]
-    A_n  = A_i * inv_l[:, None]
-    B_n  = B_i * inv_l[:, None]
-    mu   = r_i * inv_l
-    tO_i = A_n + B_n - mu[:, None] * O_i
+    if tQ is not None:
+        A_n  = A_i * inv_l[:, None]
+        B_n  = B_i * inv_l[:, None]
+        mu   = r_i * inv_l
+        tO_i = A_n + B_n - mu[:, None] * O_i
 
     lse = (m_i + tl.math.log2(l_i_safe)) * 0.6931471805599453  # ln2
 
     O_ptrs   = O  + o_base + offs_m[:, None].to(tl.int64) * stride_om + offs_dv[None, :].to(tl.int64) * stride_od
-    tO_ptrs  = tO + o_base + offs_m[:, None].to(tl.int64) * stride_om + offs_dv[None, :].to(tl.int64) * stride_od
+    if tQ is not None:
+        tO_ptrs  = tO + o_base + offs_m[:, None].to(tl.int64) * stride_om + offs_dv[None, :].to(tl.int64) * stride_od
     LSE_ptrs = LSE + (off_b * H + off_h).to(tl.int64) * SEQ_LEN_Q + offs_m.to(tl.int64)
 
     tl.store(O_ptrs,  O_i.to(O.type.element_ty),   mask=m_mask[:, None])
-    tl.store(tO_ptrs, tO_i.to(tO.type.element_ty), mask=m_mask[:, None])
+    if tQ is not None:
+        tl.store(tO_ptrs, tO_i.to(tO.type.element_ty), mask=m_mask[:, None])
     tl.store(LSE_ptrs, lse, mask=m_mask)
 
 
